@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-security-scripts: security scripts component model.
 //!
 //! Real implementation: scriptss, events, validation, deterministic storage.
