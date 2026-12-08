@@ -1,164 +1,127 @@
-//! SigmaOS-security-scripts — CLI over the persistent scripts store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-sudolint — sudoers security linter.
 //!
-//! Commands:
-//!   scripts add <id> <name> [kind] [detail]
-//!   scripts list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//! Usage:
+//!   sigmaos-sudolint lint <file> [file...]
+//!   sigmaos-sudolint check            # lint /etc/sudoers + sudoers.d
+//!   sigmaos-sudolint syntax <file>    # visudo -c backend
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SECURITY_SCRIPTS_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/security-scripts.db`.
+//! Env SIGMAOS_SUDOERS, SIGMAOS_SUDOERS_D, SIGMAOS_VISUDO override paths.
 
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use security_scripts::{Event, Scripts, SecurityScripts};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-security-scripts: {msg}");
-    ExitCode::FAILURE
-}
+use security_scripts as lib;
+use std::io::Read;
+use std::process::{Command, ExitCode};
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-security-scripts [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 scripts add <id> <name> [kind] [detail]\n\
-         \x20 scripts list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
+    eprintln!("usage: sigmaos-sudolint <lint|check|syntax> [files...]");
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SECURITY_SCRIPTS_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/security-scripts.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/security-scripts.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("security-scripts.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
+fn read_file(path: &str) -> Result<String, String> {
+    let mut buf = String::new();
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_to_string(&mut buf))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    Ok(buf)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn lint_file(path: &str, findings: &mut usize) -> bool {
+    match read_file(path) {
+        Ok(text) => {
+            let report = lib::lint(&text);
+            let local = report.findings.len();
+            *findings += local;
+            if local == 0 {
+                println!("{path}: clean ({} rules)", report.rules.len());
+            } else {
+                println!("{path}: {} finding(s)", local);
+                for f in &report.findings {
+                    println!("  line {:<4} {}", f.line_no, f.risk);
+                    println!("           {}", f.text);
+                }
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            false
+        }
+    }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match SecurityScripts::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "scripts" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_scripts(Scripts {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[1].as_str() {
+        "lint" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let mut findings = 0;
+            let mut ok = true;
+            for f in &args[2..] {
+                ok &= lint_file(f, &mut findings);
+            }
+            eprintln!("{findings} total finding(s)");
+            if findings > 0 || !ok {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        "check" => {
+            let sudoers =
+                std::env::var("SIGMAOS_SUDOERS").unwrap_or_else(|_| "/etc/sudoers".into());
+            let d = std::env::var("SIGMAOS_SUDOERS_D").unwrap_or_else(|_| "/etc/sudoers.d".into());
+            let mut findings = 0;
+            let mut ok = lint_file(&sudoers, &mut findings);
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                let mut files: Vec<_> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path().display().to_string())
+                    .filter(|p| !p.ends_with("README"))
+                    .collect();
+                files.sort();
+                for f in files {
+                    ok &= lint_file(&f, &mut findings);
                 }
             }
-            Some("list") => {
-                for it in store.scriptss() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            eprintln!("{findings} total finding(s)");
+            if findings > 0 || !ok {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        "syntax" => {
+            let visudo =
+                std::env::var("SIGMAOS_VISUDO").unwrap_or_else(|_| "/usr/sbin/visudo".into());
+            let files: Vec<&str> = if args.len() > 2 {
+                args[2..].iter().map(|s| s.as_str()).collect()
+            } else {
+                vec!["/etc/sudoers"]
+            };
+            let mut code = ExitCode::SUCCESS;
+            for f in files {
+                let out = Command::new(&visudo).args(["-c", "-f", f]).output();
+                match out {
+                    Ok(o) => {
+                        print!("{}", String::from_utf8_lossy(&o.stdout));
+                        eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                        if !o.status.success() {
+                            code = ExitCode::FAILURE;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{visudo}: {e}");
+                        code = ExitCode::FAILURE;
+                    }
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("scriptss: {}", store.scripts_count());
-            println!("events: {}", store.event_count());
+            code
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

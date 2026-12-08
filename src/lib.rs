@@ -1,240 +1,230 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-security-scripts: security scripts component model.
+//! SigmaOS-security-scripts: sudoers security linter.
 //!
-//! Real implementation: scriptss, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses sudoers-format files (`/etc/sudoers`, `/etc/sudoers.d/*`),
+//! classifies directives (alias definitions, Defaults, user specs,
+//! comments), and flags risky grants — `NOPASSWD`, unrestricted `ALL`,
+//! wildcard command paths, and world-readable-permission hints for
+//! callers that stat the file. Read-only audit; `visudo -c` remains
+//! the syntax authority.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Scripts {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Directive {
+    /// `Defaults ...` line.
+    Defaults,
+    /// `User_Alias NAME = ...` / `Cmnd_Alias` / `Host_Alias` / `Runas_Alias`.
+    Alias,
+    /// `user host = (runas) cmnds` grant line.
+    Grant,
+    /// `#` comment or blank.
+    Comment,
+    /// `#includedir` / `@includedir` / `#include` directive.
+    Include,
+    /// Anything unrecognized.
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+pub struct Rule {
+    pub line_no: usize,
+    pub directive: Directive,
+    /// Raw line text (trimmed of trailing whitespace).
+    pub text: String,
+    /// For Grant lines: the command portion after the last `=`.
+    pub commands: Option<String>,
+    /// Risk tags found on this line.
+    pub risks: Vec<&'static str>,
 }
 
-#[derive(Debug)]
-pub enum SecurityScriptsError {
-    EmptyScriptsName,
-    DuplicateScripts(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub line_no: usize,
+    pub risk: &'static str,
+    pub text: String,
 }
 
-impl fmt::Display for SecurityScriptsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyScriptsName => write!(f, "scripts name must not be empty"),
-            Self::DuplicateScripts(id) => write!(f, "duplicate scripts {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    pub rules: Vec<Rule>,
+    pub findings: Vec<Finding>,
+    pub counts: std::collections::BTreeMap<Directive, usize>,
 }
 
-impl std::error::Error for SecurityScriptsError {}
-
-pub struct SecurityScripts {
-    pub name: String,
-    scriptss: BTreeMap<String, Scripts>,
-    events: BTreeMap<String, Event>,
+/// Classify a sudoers line into a directive kind.
+pub fn classify_line(line: &str) -> Directive {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        // #include / #includedir are comments syntactically but act as
+        // directives — check before generic comment.
+        if t.starts_with("#include") || t.starts_with("@include") {
+            return Directive::Include;
+        }
+        return Directive::Comment;
+    }
+    if t.starts_with("Defaults") || t.starts_with("Defaults!") {
+        return Directive::Defaults;
+    }
+    if t.contains("_Alias") || t.starts_with("User_Alias") {
+        return Directive::Alias;
+    }
+    // Grant: contains ` = ` (or `=(`) separating lists.
+    if t.contains('=') {
+        return Directive::Grant;
+    }
+    Directive::Other
 }
 
-impl SecurityScripts {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            scriptss: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Extract the command portion of a grant line: text after the FIRST
+/// top-level `=` (runas/command separator). For `user host = (root) cmd`,
+/// commands follow the LAST `)` before command list — approximate by
+/// taking text after first `=` and stripping a leading `(runas)` group.
+fn command_part(text: &str) -> Option<String> {
+    let eq = text.find('=')?;
+    let mut rest = text[eq + 1..].trim().to_string();
+    // Strip leading (runas) spec: `(user:group)` possibly with spaces.
+    if rest.starts_with('(') {
+        if let Some(close) = rest.find(')') {
+            rest = rest[close + 1..].trim().to_string();
         }
     }
-
-    pub fn add_scripts(&mut self, item: Scripts) -> Result<(), SecurityScriptsError> {
-        if item.name.trim().is_empty() {
-            return Err(SecurityScriptsError::EmptyScriptsName);
-        }
-        let id = item.id.clone();
-        if self.scriptss.contains_key(&id) {
-            return Err(SecurityScriptsError::DuplicateScripts(id.clone()));
-        }
-        self.scriptss.insert(id, item);
-        Ok(())
-    }
-
-    pub fn scripts_count(&self) -> usize {
-        self.scriptss.len()
-    }
-
-    pub fn get_scripts(&self, id: &str) -> Option<&Scripts> {
-        self.scriptss.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SecurityScriptsError> {
-        if event.subject.trim().is_empty() {
-            return Err(SecurityScriptsError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn scriptss(&self) -> impl Iterator<Item = &Scripts> {
-        self.scriptss.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.scriptss.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SecurityScriptsError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SecurityScriptsError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SecurityScriptsError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_scripts(Scripts {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    // Strip leading tags: NOPASSWD:, PASSWD:, NOEXEC:, EXEC:, SETENV: etc.
+    loop {
+        if let Some(colon) = rest.find(':') {
+            let tag = rest[..colon].trim();
+            let known = [
+                "NOPASSWD",
+                "PASSWD",
+                "NOEXEC",
+                "EXEC",
+                "SETENV",
+                "NOSETENV",
+                "LOG_INPUT",
+                "NOLOG_INPUT",
+                "LOG_OUTPUT",
+                "NOLOG_OUTPUT",
+                "MAIL",
+                "NOMAIL",
+                "INTERCEPT",
+            ];
+            if known.contains(&tag) {
+                rest = rest[colon + 1..].trim().to_string();
+                continue;
             }
         }
-        Ok(store)
+        break;
     }
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+/// Risk patterns scanned in a grant's command text.
+fn risks_in(text: &str, commands: Option<&str>) -> Vec<&'static str> {
+    let mut risks = Vec::new();
+    let lower = text.to_lowercase();
+    if lower.contains("nopasswd") {
+        risks.push("NOPASSWD tag — commands run without password");
+    }
+    if lower.contains("setenv") && !lower.contains("nosetenv") {
+        risks.push("SETENV allowed — env vars can alter command behavior");
+    }
+    if let Some(cmds) = commands {
+        let c = cmds.trim();
+        if c == "ALL" || c.starts_with("ALL ") {
+            risks.push("unrestricted ALL command grant");
+        }
+        // Wildcard path grants: /usr/bin/* etc.
+        for tok in c.split_whitespace() {
+            let tok = tok.trim_end_matches(',');
+            if tok.contains('*') && tok.contains('/') {
+                risks.push("wildcard command path grant");
+                break;
+            }
+        }
+    }
+    risks
+}
+
+/// Parse and lint a sudoers-format buffer.
+pub fn lint(input: &str) -> Report {
+    let mut report = Report::default();
+    for (idx, raw) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim_end();
+        let directive = classify_line(line);
+        *report.counts.entry(directive).or_insert(0) += 1;
+        let commands = if directive == Directive::Grant {
+            command_part(line)
+        } else {
+            None
+        };
+        let risks = risks_in(line, commands.as_deref());
+        for r in &risks {
+            report.findings.push(Finding {
+                line_no,
+                risk: r,
+                text: line.chars().take(100).collect(),
+            });
+        }
+        report.rules.push(Rule {
+            line_no,
+            directive,
+            text: line.to_string(),
+            commands,
+            risks,
+        });
+    }
+    report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_scripts(id: &str, name: &str) -> Scripts {
-        Scripts {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn classify_directives() {
+        assert_eq!(classify_line("# comment"), Directive::Comment);
+        assert_eq!(classify_line(""), Directive::Comment);
+        assert_eq!(classify_line("Defaults env_reset"), Directive::Defaults);
+        assert_eq!(
+            classify_line("User_Alias ADMINS = alice, bob"),
+            Directive::Alias
+        );
+        assert_eq!(classify_line("%sudo ALL=(ALL:ALL) ALL"), Directive::Grant);
+        assert_eq!(
+            classify_line("#includedir /etc/sudoers.d"),
+            Directive::Include
+        );
     }
 
     #[test]
-    fn test_create() {
-        let m = SecurityScripts::new("SecurityScripts");
-        assert_eq!(m.name, "SecurityScripts");
-        assert_eq!(m.scripts_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn command_part_strips_runas_and_tags() {
+        assert_eq!(
+            command_part("alice ALL=(root) NOPASSWD: /bin/ls"),
+            Some("/bin/ls".to_string())
+        );
+        assert_eq!(
+            command_part("%sudo ALL=(ALL:ALL) ALL"),
+            Some("ALL".to_string())
+        );
     }
 
     #[test]
-    fn test_add_scripts() {
-        let mut m = SecurityScripts::new("SecurityScripts");
-        m.add_scripts(sample_scripts("a1", "Alpha")).unwrap();
-        assert_eq!(m.scripts_count(), 1);
-        assert!(m.get_scripts("a1").is_some());
+    fn lint_flags_nopasswd_and_all() {
+        let input =
+            "%sudo ALL=(ALL:ALL) ALL\nalice ALL=(root) NOPASSWD: /bin/systemctl restart nginx\n";
+        let r = lint(input);
+        assert_eq!(r.findings.len(), 2); // ALL grant + NOPASSWD
+        assert!(r.findings.iter().any(|f| f.risk.contains("NOPASSWD")));
+        assert!(r.findings.iter().any(|f| f.risk.contains("ALL")));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SecurityScripts::new("SecurityScripts");
-        assert!(m.add_scripts(sample_scripts("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SecurityScripts::new("SecurityScripts");
-        m.add_scripts(sample_scripts("x", "One")).unwrap();
-        assert!(m.add_scripts(sample_scripts("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SecurityScripts::new("SecurityScripts");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn lint_clean_file() {
+        let input = "Defaults env_reset\nalice ALL=(root) /usr/bin/apt update\n";
+        let r = lint(input);
+        assert!(r.findings.is_empty());
     }
 }
