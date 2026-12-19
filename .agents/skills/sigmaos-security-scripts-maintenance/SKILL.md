@@ -1,6 +1,6 @@
 ---
 name: sigmaos-security-scripts-maintenance
-description: Maintain SigmaOS-security-scripts (system): Security scripts component for SigmaOS
+description: "Maintain SigmaOS-security-scripts (system): Security scripts component for SigmaOS"
 ---
 
 # SigmaOS-security-scripts Maintenance & Parity Skill
