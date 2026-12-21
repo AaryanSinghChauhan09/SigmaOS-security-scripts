@@ -4,7 +4,7 @@ Security scripts component for SigmaOS
 
 ## Overview
 
-`SigmaOS-security-scripts` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-security-scripts` — sudoers security linter. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
