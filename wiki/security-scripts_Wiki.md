@@ -1,6 +1,6 @@
 # SigmaOS-security-scripts Component Wiki
 
-Security scripts component for SigmaOS
+sudoers security linter
 
 ## Component contract
 
