@@ -3,7 +3,7 @@ name = "SigmaOS-security-scripts"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS security-scripts component"
+description = "sudoers security linter"
 
 [lib]
 name = "security_scripts"
