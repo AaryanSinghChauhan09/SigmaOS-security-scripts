@@ -1,6 +1,6 @@
 # SigmaOS-security-scripts
 
-- **Description:** Security scripts component for SigmaOS
+- **Description:** sudoers security linter
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~359 non-empty LOC
 - **Tests:** `tests/` present

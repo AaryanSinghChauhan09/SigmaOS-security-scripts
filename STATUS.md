@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Security scripts component for SigmaOS
+- **Description:** sudoers security linter
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-security-scripts` · Version `0.1.0` · Kind `security_core` · Category `Security`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
