@@ -4,7 +4,7 @@ sudoers security linter
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-security-scripts`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
